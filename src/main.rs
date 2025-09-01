@@ -1,13 +1,69 @@
-pub fn single_player_tables(
+//! mjai-compliant bot that only goes for tile efficiency
+//! Very inefficient because it does a brute-force search.
+use std::io::BufRead;
+
+// Timeout set by mjai.app
+const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Custom metadata that mimics mortal's
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Metadata {
+    /// This is named q-values but actually it's just the preference of the bot
+    /// Included purely for compatibility with akagi
+    pub q_values: Option<Vec<f32>>,
+    pub mask_bits: Option<u64>,
+    pub shanten: Option<i8>,
+    pub eval_time_ns: Option<u64>,
+}
+
+/// Basic mjai event with some potential extra data
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct EventExt {
+    #[serde(flatten)]
+    pub event: riichi::mjai::Event,
+    pub meta: Metadata,
+}
+
+/// Convert our own weights into something similar to Mortal's
+/// This allows for a prettier display in akagi
+fn recommend_to_meta(weights: Vec<(u8, f32)>) -> Metadata {
+    let mut weights = weights.clone();
+    weights.sort_by_key(|&(x, _)| x);
+
+    let mut mask_bits: u64 = 0;
+    let mut q_values = vec![];
+    for &(action, weight) in &weights {
+        if (mask_bits & (1u64 << action)) == 1 {
+            continue;
+        }
+        mask_bits |= 1u64 << action;
+        q_values.push(weight);
+    }
+
+    Metadata {
+        q_values: Some(q_values),
+        mask_bits: Some(mask_bits),
+        shanten: None,
+        eval_time_ns: None,
+    }
+}
+
+
+/// Shared implementation for single_player_tables and single_player_tables_simple
+fn single_player_tables_inner(
     state: &riichi::state::PlayerState,
-    shanten: i8,
+    simple: bool,
 ) -> Option<Vec<riichi::algo::sp::Candidate>> {
+    let shanten = state.real_time_shanten();
     if state.tiles_left < 4 {
         return None;
     }
     if shanten == -1 {
-        return None;
+        return Some(single_player_tables_after_discards(state));
     }
+
     let mut can_discard = state.last_cans.can_discard;
     let (tsumos_left, calc_haitei) = if can_discard {
         (state.tiles_left / 4, state.tiles_left % 4 == 0)
@@ -74,20 +130,15 @@ pub fn single_player_tables(
         sort_result: true,
         maximize_win_prob: false,
         calc_tegawari: true,
-        calc_shanten_down: shanten <= 4,
+        calc_shanten_down: true,
     };
 
-    let mut max_ev_table = sp_calc
-        .calc(init_state, can_discard, tsumos_left, shanten)
-        .ok()?;
-    max_ev_table.sort_by_key(|candidate| {
-        if !candidate.exp_values.is_empty() {
-            -((candidate.exp_values[0] * candidate.win_probs[0]).powi(2) / candidate.win_probs[0])
-                as i32
-        } else {
-            0
-        }
-    });
+    let mut max_ev_table = if simple {
+        sp_calc.calc_simple(init_state, can_discard, tsumos_left, shanten).ok()?
+    } else {
+        sp_calc.calc(init_state, can_discard, tsumos_left, shanten).ok()?
+    };
+
     if is_discard_after_riichi {
         max_ev_table[0].tile = state.last_self_tsumo?;
     }
@@ -95,33 +146,93 @@ pub fn single_player_tables(
     Some(max_ev_table)
 }
 
+
+/// Calculate the expected value of a hand assuming tsumo-only
+pub fn single_player_tables(
+    state: &riichi::state::PlayerState,
+) -> Option<Vec<riichi::algo::sp::Candidate>> {
+    single_player_tables_inner(state, false)
+}
+
+/// Calculate the future shanten and ukeira of a hand
+pub fn single_player_tables_simple(
+    state: &riichi::state::PlayerState,
+) -> Option<Vec<riichi::algo::sp::Candidate>> {
+    single_player_tables_inner(state, true)
+}
+
+/// Calculate the expected value of a hand with timeout fallback to simple calculation
+pub fn single_player_tables_with_timeout(
+    state: &riichi::state::PlayerState,
+) -> Option<Vec<riichi::algo::sp::Candidate>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let state_clone = state.clone(); // requires Clone on PlayerState
+    std::thread::spawn(move || {
+        let result = single_player_tables(&state_clone);
+        let _ = tx.send(result);
+    });
+
+    match rx.recv_timeout(TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => single_player_tables_simple(state),
+    }
+}
+
+
+/// Calculate the expected value of a hand even if the hand is already agari
+pub fn single_player_tables_after_discards(
+    state: &riichi::state::PlayerState,
+) -> Vec<riichi::algo::sp::Candidate> {
+    let mut candidates = vec![];
+    for (tile, _) in state
+        .discard_candidates_aka()
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c)
+    {
+        let tile = riichi::must_tile!(tile);
+        let event = riichi::mjai::Event::Dahai {
+            actor: state.player_id,
+            pai: tile,
+            tsumogiri: Some(tile) == state.last_self_tsumo,
+        };
+        let mut state = state.clone();
+        state.update(&event).unwrap();
+        if let Some(candidate) = &single_player_tables(&state).unwrap_or_default().first() {
+            candidates.push(riichi::algo::sp::Candidate {
+                tile,
+                tenpai_probs: candidate.tenpai_probs,
+                win_probs: candidate.win_probs,
+                exp_values: candidate.exp_values,
+                required_tiles: candidate.required_tiles,
+                num_required_tiles: candidate.num_required_tiles,
+                shanten_down: candidate.shanten_down,
+            });
+        }
+    }
+
+    candidates
+}
+
+/// Calculate the expected value of a hand after performing other non-dahai actions
 pub fn single_player_tables_after_calls(
     state: &riichi::state::PlayerState,
 ) -> Vec<(
-    Option<riichi::mjai::Event>,
+    Option<(riichi::mjai::Event, u8)>,
     Vec<riichi::algo::sp::Candidate>,
 )> {
-    let mut candidates = vec![];
-    if state.last_cans.can_discard {
-        if state.last_cans.can_riichi {
-            candidates.push((
-                Some(riichi::mjai::Event::Reach {
-                    actor: state.player_id,
-                }),
-                single_player_tables(state, state.real_time_shanten()).unwrap_or_default(),
-            ));
-            let mut state = state.clone();
-            state.last_cans.can_riichi = false;
-            candidates.push((
-                None,
-                single_player_tables(&state, state.real_time_shanten()).unwrap_or_default(),
-            ));
-        } else {
-            candidates.push((
-                None,
-                single_player_tables(state, state.real_time_shanten()).unwrap_or_default(),
-            ));
-        }
+    use rayon::prelude::*;
+
+    let mut events: Vec<Option<(riichi::mjai::Event, u8)>> = vec![];
+
+    events.push(None);
+    if state.last_cans.can_riichi {
+        events.push(Some((
+            riichi::mjai::Event::Reach {
+                actor: state.player_id,
+            },
+            37,
+        )));
     }
     if state.last_cans.can_chi_low {
         let pai = state.last_kawa_tile.unwrap();
@@ -137,18 +248,15 @@ pub fn single_player_tables_after_calls(
         } else {
             [first, first.next()]
         };
-        let event = riichi::mjai::Event::Chi {
-            actor: state.player_id,
-            target: state.last_cans.target_actor,
-            pai,
-            consumed,
-        };
-        let mut state = state.clone();
-        state.update(&event).unwrap();
-        candidates.push((
-            Some(event),
-            single_player_tables(&state, state.real_time_shanten()).unwrap_or_default(),
-        ));
+        events.push(Some((
+            riichi::mjai::Event::Chi {
+                actor: state.player_id,
+                target: state.last_cans.target_actor,
+                pai,
+                consumed,
+            },
+            38,
+        )));
     }
     if state.last_cans.can_chi_mid {
         let pai = state.last_kawa_tile.unwrap();
@@ -163,18 +271,15 @@ pub fn single_player_tables_after_calls(
         } else {
             [pai.prev(), pai.next()]
         };
-        let event = riichi::mjai::Event::Chi {
-            actor: state.player_id,
-            target: state.last_cans.target_actor,
-            pai,
-            consumed,
-        };
-        let mut state = state.clone();
-        state.update(&event).unwrap();
-        candidates.push((
-            Some(event),
-            single_player_tables(&state, state.real_time_shanten()).unwrap_or_default(),
-        ));
+        events.push(Some((
+            riichi::mjai::Event::Chi {
+                actor: state.player_id,
+                target: state.last_cans.target_actor,
+                pai,
+                consumed,
+            },
+            39,
+        )));
     }
     if state.last_cans.can_chi_high {
         let pai = state.last_kawa_tile.unwrap();
@@ -190,18 +295,15 @@ pub fn single_player_tables_after_calls(
         } else {
             [last.prev(), last]
         };
-        let event = riichi::mjai::Event::Chi {
-            actor: state.player_id,
-            target: state.last_cans.target_actor,
-            pai,
-            consumed,
-        };
-        let mut state = state.clone();
-        state.update(&event).unwrap();
-        candidates.push((
-            Some(event),
-            single_player_tables(&state, state.real_time_shanten()).unwrap_or_default(),
-        ));
+        events.push(Some((
+            riichi::mjai::Event::Chi {
+                actor: state.player_id,
+                target: state.last_cans.target_actor,
+                pai,
+                consumed,
+            },
+            40,
+        )));
     }
     if state.last_cans.can_pon {
         let pai = state.last_kawa_tile.unwrap();
@@ -216,18 +318,15 @@ pub fn single_player_tables_after_calls(
         } else {
             [pai.deaka(); 2]
         };
-        let event = riichi::mjai::Event::Pon {
-            actor: state.player_id,
-            target: state.last_cans.target_actor,
-            pai,
-            consumed,
-        };
-        let mut state = state.clone();
-        state.update(&event).unwrap();
-        candidates.push((
-            Some(event),
-            single_player_tables(&state, state.real_time_shanten()).unwrap_or_default(),
-        ));
+        events.push(Some((
+            riichi::mjai::Event::Pon {
+                actor: state.player_id,
+                target: state.last_cans.target_actor,
+                pai,
+                consumed,
+            },
+            41,
+        )));
     }
     if state.last_cans.can_daiminkan {
         let tile = state.last_kawa_tile.unwrap();
@@ -236,39 +335,29 @@ pub fn single_player_tables_after_calls(
         } else {
             [tile.akaize(), tile, tile]
         };
-        let event = riichi::mjai::Event::Daiminkan {
-            actor: state.player_id,
-            target: state.last_cans.target_actor,
-            pai: tile,
-            consumed,
-        };
-        let mut state = state.clone();
-        state.update(&event).unwrap();
-        candidates.push((
-            Some(event),
-            single_player_tables(&state, state.real_time_shanten()).unwrap_or_default(),
-        ));
+        events.push(Some((
+            riichi::mjai::Event::Daiminkan {
+                actor: state.player_id,
+                target: state.last_cans.target_actor,
+                pai: tile,
+                consumed,
+            },
+            42,
+        )));
     }
     if state.last_cans.can_ankan {
-        let ankan_candidates = state.ankan_candidates;
-        if !ankan_candidates.is_empty() {
-            let tile = ankan_candidates[0];
-            let event = riichi::mjai::Event::Ankan {
-                actor: state.player_id,
-                consumed: [tile.akaize(), tile, tile, tile],
-            };
-            let mut state = state.clone();
-            state.update(&event).unwrap();
-            candidates.push((
-                Some(event),
-                single_player_tables(&state, state.real_time_shanten()).unwrap_or_default(),
-            ));
+        for tile in &state.ankan_candidates {
+            events.push(Some((
+                riichi::mjai::Event::Ankan {
+                    actor: state.player_id,
+                    consumed: [tile.akaize(), *tile, *tile, *tile],
+                },
+                42,
+            )));
         }
     }
     if state.last_cans.can_kakan {
-        let kakan_candidates = state.kakan_candidates;
-        if !kakan_candidates.is_empty() {
-            let tile = kakan_candidates[0];
+        for tile in &state.kakan_candidates {
             let can_akaize_target = match tile.as_u8() {
                 riichi::tu8!(5m) => state.akas_in_hand[0],
                 riichi::tu8!(5p) => state.akas_in_hand[1],
@@ -280,84 +369,220 @@ pub fn single_player_tables_after_calls(
             } else {
                 (tile.deaka(), [tile.akaize(), tile.deaka(), tile.deaka()])
             };
-            let event = riichi::mjai::Event::Kakan {
-                actor: state.player_id,
-                pai,
-                consumed,
-            };
-            let mut state = state.clone();
-            state.update(&event).unwrap();
-            candidates.push((
-                Some(event),
-                single_player_tables(&state, state.real_time_shanten()).unwrap_or_default(),
-            ));
+            events.push(Some((
+                riichi::mjai::Event::Kakan {
+                    actor: state.player_id,
+                    pai,
+                    consumed,
+                },
+                42,
+            )));
         }
     }
 
-    candidates
+    events
+        .into_par_iter()
+        .map(|event| {
+            let mut state = state.clone();
+            if let Some((ref event, _)) = event {
+                state.update(event).unwrap();
+            } else if state.last_cans.can_riichi {
+                // if can_riichi then no action is equivalent to an explicit deny of riichi
+                state.last_cans.can_riichi = false;
+            }
+            let tables = single_player_tables_with_timeout(&state).unwrap_or_default();
+            (event, tables)
+        })
+        .collect()
 }
 
-pub fn decide_best_action(state: &riichi::state::PlayerState) -> riichi::mjai::Event {
-    single_player_tables_after_calls(state)
-        .into_iter()
-        .max_by_key(|(_, candidates)| {
-            if !candidates.is_empty() && !candidates[0].exp_values.is_empty() {
-                ((candidates[0].exp_values[0] * candidates[0].win_probs[0]).powi(2) / candidates[0].win_probs[0]) as i32
-            } else {
-                0
-            }
-        })
-        .map(|(event, candidates)| {
-            event.unwrap_or_else(|| {
-                let tile = if !candidates.is_empty() {
-                    candidates[0].tile
-                } else {
-                    state.last_self_tsumo.unwrap_or_else(|| {
-                        state
-                            .discard_candidates_aka()
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, x)| **x)
-                            .next()
-                            .map(|(tile, _)| riichi::must_tile!(tile))
-                            .unwrap_or_default()
-                    })
-                };
-                riichi::mjai::event::Event::Dahai {
-                    actor: state.player_id,
-                    pai: tile,
-                    tsumogiri: state.last_self_tsumo == Some(tile),
+/// Calculate the expected value for every possible action
+pub fn single_player_tables_values(
+    state: &riichi::state::PlayerState,
+) -> Vec<((riichi::mjai::Event, u8), f32)> {
+    let mut weights = vec![];
+    for (event, candidates) in single_player_tables_after_calls(state) {
+        if let Some((event, mask_bit)) = event {
+            // the aftermath of an event call (chi, pon, kan, riichi)
+            let called_tile = match event {
+                riichi::mjai::Event::Chi { pai, .. } | riichi::mjai::Event::Pon { pai, .. } => {
+                    Some(pai.deaka())
                 }
-            })
-        })
-        .unwrap_or(riichi::mjai::Event::None)
+                _ => None,
+            };
+            let Some(candidate) = candidates
+                .iter()
+                .find(|candidate| Some(candidate.tile.deaka()) != called_tile)
+            else {
+                continue;
+            };
+            let exp_value = candidate.exp_values.first().cloned().unwrap_or_default();
+            let win_prob = candidate.win_probs.first().cloned().unwrap_or_default();
+            let tenpai_prob = candidate.tenpai_probs.first().cloned().unwrap_or_default();
+            // don't let the bot riichi just for the sake of riichi but encourage it to kan, represented by arbitrary 1000 points at agari
+            let score_bonus = match event {
+                riichi::mjai::Event::Reach { .. } => -1000.0 * win_prob,
+                riichi::mjai::Event::Daiminkan { .. }
+                | riichi::mjai::Event::Ankan { .. }
+                | riichi::mjai::Event::Kakan { .. } => 1000.0 * win_prob,
+                _ => 0.0,
+            };
+            // weigh based on expected value or win/tenpai chance
+            weights.push((
+                (event, mask_bit),
+                if exp_value > 0.0 {
+                    exp_value + score_bonus
+                } else if win_prob > 0.0 {
+                    -1000.0 * (1.0 - win_prob) + score_bonus
+                } else {
+                    -1000.0 - -1000.0 * (1.0 - tenpai_prob) + score_bonus
+                },
+            ))
+        } else if candidates.len() == 1 && candidates[0].tile == riichi::t!(?) {
+            // pass
+            for candidate in candidates {
+                let exp_value = candidate.exp_values.first().cloned().unwrap_or_default();
+                let win_prob = candidate.win_probs.first().cloned().unwrap_or_default();
+                let tenpai_prob = candidate.tenpai_probs.first().cloned().unwrap_or_default();
+                weights.push((
+                    (riichi::mjai::Event::None, 45),
+                    if exp_value > 0.0 {
+                        exp_value
+                    } else if win_prob > 0.0 {
+                        -1000.0 * (1.0 - win_prob)
+                    } else {
+                        -1000.0 - -1000.0 * (1.0 - tenpai_prob)
+                    },
+                ))
+            }
+        } else if !candidates.is_empty() {
+            // dahai candidates
+            let rule_discard_candidates = state.discard_candidates_aka();
+            for candidate in candidates {
+                if !rule_discard_candidates[candidate.tile.as_usize()] {
+                    continue;
+                }
+                let event = riichi::mjai::Event::Dahai {
+                    actor: state.player_id,
+                    pai: candidate.tile,
+                    tsumogiri: Some(candidate.tile) == state.last_self_tsumo,
+                };
+                let exp_value = candidate.exp_values.first().cloned().unwrap_or_default();
+                let win_prob = candidate.win_probs.first().cloned().unwrap_or_default();
+                let tenpai_prob = candidate.tenpai_probs.first().cloned().unwrap_or_default();
+                weights.push((
+                    (event, candidate.tile.as_u8()),
+                    if exp_value > 0.0 {
+                        exp_value
+                    } else if win_prob > 0.0 {
+                        -1000.0 * (1.0 - win_prob)
+                    } else {
+                        -1000.0 - -1000.0 * (1.0 - tenpai_prob)
+                    },
+                ))
+            }
+        } else if state.last_cans.can_discard {
+            // failed evaluation when our turn (no more tsumos) -> improve shanten
+            let discard_candidates = state.discard_candidates_aka();
+            let tile = (0..37)
+                .filter(|tile| discard_candidates[*tile])
+                .map(|tile| riichi::must_tile!(tile))
+                .max_by_key(|tile| {
+                    (
+                        state.next_shanten_discards[tile.deaka().as_usize()],
+                        state.keep_shanten_discards[tile.deaka().as_usize()],
+                        !tile.is_aka(),
+                        state.last_self_tsumo == Some(*tile),
+                    )
+                })
+                .unwrap();
+            let event = riichi::mjai::Event::Dahai {
+                actor: state.player_id,
+                pai: tile,
+                tsumogiri: Some(tile) == state.last_self_tsumo,
+            };
+            weights.push(((event, tile.as_u8()), 0.0))
+        } else {
+            // failed evaluation for no action when not our turn -> pass
+            weights.push(((riichi::mjai::Event::None, 45), 0.0));
+        }
+    }
+
+    weights.sort_by(|(_, a), (_, b)| b.partial_cmp(a).unwrap());
+
+    weights
 }
+
+/// Decide the best action based on the expected value
+pub fn decide_best_action(state: &riichi::state::PlayerState) -> EventExt {
+    let weights = single_player_tables_values(state);
+    let recommend = weights
+        .iter()
+        .map(|((_, bit), value)| (*bit, *value))
+        .collect::<Vec<_>>();
+    EventExt {
+        event: weights[0].0.0.clone(),
+        meta: recommend_to_meta(recommend),
+    }
+}
+
 
 pub fn main() {
-    use std::io::BufRead;
-
     let player_id: u8 = std::env::args().nth(1).unwrap().parse().unwrap();
+    // let player_id: u8 = 0;
     let mut state = riichi::state::PlayerState::new(player_id);
+    // let file = std::fs::File::open("example.json").unwrap();
+    // let reader = std::io::BufReader::new(file);
+    // for line in reader.lines() {
     for line in std::io::stdin().lock().lines() {
-        let events: Vec<riichi::mjai::Event> = serde_json::from_str(&line.unwrap()).unwrap();
-        for event in events {
-            state.update(&event).unwrap();
+        let line = line.unwrap();
+        let events: Vec<riichi::mjai::Event> = if line.trim_start().starts_with('{') {
+            vec![serde_json::from_str(&line).unwrap()]
+        } else {
+            serde_json::from_str(&line).unwrap()
+        };
+        eprintln!("<- {}", serde_json::to_string(&events).unwrap());
+        for event in events.iter() {
+            state.update(event).unwrap();
         }
-        let event = if state.last_cans.can_agari() {
-            riichi::mjai::Event::Hora {
-                actor: state.player_id,
-                target: state.last_cans.target_actor,
-                deltas: None,
-                ura_markers: None,
+        let eval_time_start = std::time::Instant::now();
+        let mut event = if state.rule_based_agari() {
+            // if the best-case ura-dora will not end the game with us in 4th place
+            EventExt {
+                event: riichi::mjai::Event::Hora {
+                    actor: state.player_id,
+                    target: state.last_cans.target_actor,
+                    deltas: None,
+                    ura_markers: None,
+                },
+                meta: recommend_to_meta(vec![(43, 1.0), (45, 0.0)]),
             }
         } else if state.rule_based_ryukyoku() {
-            riichi::mjai::Event::Ryukyoku { deltas: None }
+            // if we have exactly 9 unique orphans and less than 7 are honors
+            EventExt {
+                event: riichi::mjai::Event::Ryukyoku { deltas: None },
+                meta: recommend_to_meta(vec![(44, 1.0), (45, 0.0)]),
+            }
+        } else if state.last_cans.can_discard && state.riichi_accepted[0] {
+            EventExt {
+                event: riichi::mjai::Event::Dahai {
+                    actor: state.player_id,
+                    pai: state.last_self_tsumo.unwrap(),
+                    tsumogiri: true,
+                },
+                meta: recommend_to_meta(vec![(state.last_self_tsumo.unwrap().as_u8(), 0.0)]),
+            }
         } else if state.last_cans.can_act() {
             decide_best_action(&state)
         } else {
-            riichi::mjai::Event::None
+            EventExt {
+                event: riichi::mjai::Event::None,
+                meta: recommend_to_meta(vec![]),
+            }
         };
-        eprintln!("{}", state.brief_info());
-        println!("{}", serde_json::to_string(&event).unwrap())
+        event.meta.eval_time_ns = Some(eval_time_start.elapsed().as_nanos() as u64);
+        event.meta.shanten = Some(state.real_time_shanten());
+        eprintln!("-> {}", serde_json::to_string(&event).unwrap());
+        println!("{}", serde_json::to_string(&event).unwrap());
     }
 }

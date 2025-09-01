@@ -60,7 +60,7 @@ pub struct SPCalculator<'a> {
     pub calc_shanten_down: bool,
 }
 
-struct SPCalculatorState<'a, const MAX_TSUMO: usize> {
+pub struct SPCalculatorState<'a, const MAX_TSUMO: usize> {
     sup: &'a SPCalculator<'a>,
     state: State,
 
@@ -131,6 +131,57 @@ impl SPCalculator<'_> {
         let candidates = static_expand!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
         Ok(candidates)
     }
+
+    pub fn calc_simple(
+        &self,
+        init_state: InitState,
+        can_discard: bool,
+        tsumos_left: u8,
+        cur_shanten: i8,
+    ) -> Result<Vec<Candidate>> {
+        ensure!(cur_shanten >= 0, "can't calculate an agari hand");
+        ensure!(tsumos_left >= 1, "need at least one more tsumo");
+        ensure!(tsumos_left <= MAX_TSUMOS_LEFT as u8);
+
+        #[cfg(feature = "sp_reproduce_cpp_ver")]
+        let max_tsumo = if can_discard { 17 } else { 18 };
+        #[cfg(not(feature = "sp_reproduce_cpp_ver"))]
+        let max_tsumo = tsumos_left as usize;
+
+        let state = State::from(init_state);
+        let n_left_tiles = state.sum_left_tiles() as usize;
+
+        // Despite the bloating binary size, the use of const generics here may
+        // help eliminate branches (eg. bound checks) and reduce buffer space,
+        // and allow more aggressive loop unroll and vectorization.
+        macro_rules! static_expand {
+            ($($n:literal),*) => {
+                match max_tsumo {
+                    $($n => {
+                        let tsumo_prob_table = build_tsumo_prob_table(n_left_tiles);
+                        let not_tsumo_prob_table = build_not_tsumo_prob_table(n_left_tiles);
+                        let mut calc_state = SPCalculatorState::<$n> {
+                            sup: self,
+                            state,
+                            tsumo_prob_table: &tsumo_prob_table,
+                            not_tsumo_prob_table: &not_tsumo_prob_table,
+                            discard_cache: Default::default(),
+                            draw_cache: Default::default(),
+                            #[cfg(feature = "sp_reproduce_cpp_ver")]
+                            real_max_tsumo: tsumos_left as usize,
+                        };
+                        calc_state.calc_simple(can_discard, cur_shanten)
+                    },)*
+                    _ => unreachable!(),
+                }
+            }
+        }
+        #[cfg(feature = "sp_reproduce_cpp_ver")]
+        let candidates = static_expand!(17, 18);
+        #[cfg(not(feature = "sp_reproduce_cpp_ver"))]
+        let candidates = static_expand!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+        Ok(candidates)
+    }
 }
 
 fn build_tsumo_prob_table<const MAX_TSUMO: usize>(n_left_tiles: usize) -> [[f32; MAX_TSUMO]; 4] {
@@ -168,36 +219,33 @@ fn build_not_tsumo_prob_table<const MAX_TSUMO: usize>(
 
 impl<const MAX_TSUMO: usize> SPCalculatorState<'_, MAX_TSUMO> {
     fn calc(&mut self, can_discard: bool, cur_shanten: i8) -> Vec<Candidate> {
-        if cur_shanten <= SHANTEN_THRES {
-            // 3向聴以下は聴牌確率、和了確率、期待値を計算する。
-            let mut candidates = if can_discard {
-                self.analyze_discard(cur_shanten)
-            } else {
-                self.analyze_draw(cur_shanten)
-            };
-
-            if self.sup.sort_result && !candidates.is_empty() {
-                let by = if self.sup.maximize_win_prob {
-                    CandidateColumn::WinProb
-                } else {
-                    CandidateColumn::EV
-                };
-                candidates.sort_by(|l, r| r.cmp(l, by));
-            }
-            candidates
+        let mut candidates = if can_discard {
+            self.analyze_discard(cur_shanten)
         } else {
-            // 4向聴以上は受入枚数のみ計算する。
-            let mut candidates = if can_discard {
-                self.analyze_discard_simple(cur_shanten)
-            } else {
-                self.analyze_draw_simple()
-            };
+            self.analyze_draw(cur_shanten)
+        };
 
-            if self.sup.sort_result && !candidates.is_empty() {
-                candidates.sort_by(|l, r| r.cmp(l, CandidateColumn::NotShantenDown));
-            }
-            candidates
+        if self.sup.sort_result && !candidates.is_empty() {
+            let by = if self.sup.maximize_win_prob {
+                CandidateColumn::WinProb
+            } else {
+                CandidateColumn::EV
+            };
+            candidates.sort_by(|l, r| r.cmp(l, by));
         }
+        candidates
+    }
+    fn calc_simple(&mut self, can_discard: bool, cur_shanten: i8) -> Vec<Candidate> {
+        let mut candidates = if can_discard {
+            self.analyze_discard_simple(cur_shanten)
+        } else {
+            self.analyze_draw_simple()
+        };
+
+        if self.sup.sort_result && !candidates.is_empty() {
+            candidates.sort_by(|l, r| r.cmp(l, CandidateColumn::NotShantenDown));
+        }
+        candidates
     }
 
     fn analyze_discard(&mut self, shanten: i8) -> Vec<Candidate> {

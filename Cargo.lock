@@ -793,7 +793,10 @@ name = "riichitomy"
 version = "0.1.0"
 dependencies = [
  "libriichi",
+ "rayon",
+ "serde",
  "serde_json",
+ "serde_with",
 ]
 
 [[package]]
